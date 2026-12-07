@@ -25,7 +25,7 @@ vm.runInNewContext(bundled, {
 		Notice: class {}, normalizePath: path => path,
 	} : require(name),
 });
-const { getSearchParagraphs, getBlockInsertion, blockIdText, SearchEngine, AdvancedResultModal } = module.exports;
+const { default: EasyLinkPlugin, getSearchParagraphs, getBlockInsertion, blockIdText, SearchEngine, AdvancedResultModal } = module.exports;
 const getSearchBlocks = (content, cache) => getSearchParagraphs(content, cache).flatMap(paragraph => paragraph.targets);
 
 function position(content, start, end) {
@@ -70,8 +70,8 @@ test("UL, OL, and tasks show the whole paragraph but link to the matching item",
 		assert.equal(results[0].content, content);
 		assert.equal(results[0].block.content, `${marker} banana`);
 		let selection;
-		const modal = new AdvancedResultModal(fixture.app, {}, results,
-			{ replaceSelection: text => { selection = text; } }, "banana", new Set(["banana"]));
+		const modal = new AdvancedResultModal(fixture.app, { settings: {} }, results,
+			{ getSelection: () => "banana", replaceSelection: text => { selection = text; } }, "banana", new Set(["banana"]));
 		await modal.insertLink(results[0]);
 		assert.match(fixture.state.content, new RegExp(`banana \\^([a-z0-9]+)\\n`));
 		assert.equal(fixture.state.content.split("\n")[2], `${marker} cherry`);
@@ -95,7 +95,7 @@ test("link creation reuses the selected item's existing ID without editing it", 
 	const content = "- apple ^apple-id\n- banana";
 	const fixture = appFor(content, listCache(content));
 	const results = await search(fixture, ["apple"]);
-	const modal = new AdvancedResultModal(fixture.app, {}, results, {}, "apple", new Set());
+	const modal = new AdvancedResultModal(fixture.app, { settings: {} }, results, {}, "apple", new Set());
 	assert.equal(await modal.buildLinkPath(results[0]), "Target#^apple-id");
 	assert.equal(fixture.state.content, content);
 });
@@ -113,7 +113,7 @@ test("the active editor receives the ID on the matching item", async () => {
 	} };
 	fixture.app.vault.process = () => { throw new Error("Expected the editor path"); };
 	const results = await search(fixture, ["banana"]);
-	const modal = new AdvancedResultModal(fixture.app, {}, results, {}, "banana", new Set());
+	const modal = new AdvancedResultModal(fixture.app, { settings: {} }, results, {}, "banana", new Set());
 	const link = await modal.buildLinkPath(results[0]);
 	assert.match(link, /^Target#\^[a-z0-9]+$/);
 	assert.match(fixture.state.content, /^- apple\n- banana \^[a-z0-9]+\n- cherry$/);
@@ -195,8 +195,8 @@ test("file title links target the file itself and do not modify its content", as
 	fixture.app.vault.process = () => { throw new Error("File links should not modify the target"); };
 	const results = await search(fixture, ["target"]);
 	let selection;
-	const modal = new AdvancedResultModal(fixture.app, {}, results,
-		{ replaceSelection: text => { selection = text; } }, "target", new Set(["target"]));
+	const modal = new AdvancedResultModal(fixture.app, { settings: {} }, results,
+		{ getSelection: () => "target", replaceSelection: text => { selection = text; } }, "target", new Set(["target"]));
 	await modal.insertLink(results[0]);
 	assert.equal(selection, "[[Target|target]]");
 	assert.equal(fixture.state.content, "- body");
@@ -227,4 +227,52 @@ test("ignored folders and current-file settings also apply to file title results
 	const excludedFolder = await new SearchEngine(fixture.app,
 		{ foldersToIgnore: ["Ignored"], searchCurrentFile: true }, new Set()).performSearch(new Set(["target"]));
 	assert.equal(excludedFolder.length, 0);
+});
+
+test("new searches use the saved heading filter before applying the results limit", async () => {
+	const plugin = new EasyLinkPlugin();
+	plugin.loadData = async () => ({ maxResults: 1 });
+	await plugin.loadSettings();
+	const results = [{ type: "file" }, { type: "heading" }, { type: "block" }];
+	assert.equal(plugin.settings.headersOnlyByDefault, false);
+	assert.equal(new AdvancedResultModal({}, plugin, results, {}, "", new Set()).getItems()[0].type, "file");
+	plugin.loadData = async () => ({ maxResults: 1, headersOnlyByDefault: true });
+	await plugin.loadSettings();
+	assert.equal(new AdvancedResultModal({}, plugin, results, {}, "", new Set()).getItems()[0].type, "heading");
+});
+
+test("a read error in one note does not hide matches in another note", async () => {
+	const fixture = appFor("- banana", listCache("- banana"));
+	const unavailable = { path: "Unavailable.md", basename: "Unavailable" };
+	fixture.app.vault.getMarkdownFiles = () => [unavailable, fixture.file];
+	fixture.app.vault.cachedRead = async file => {
+		if (file === unavailable) throw new Error("Read failed");
+		return fixture.state.content;
+	};
+	const results = await search(fixture, ["banana"]);
+	assert.equal(results.length, 1);
+	assert.equal(results[0].file, fixture.file);
+});
+
+test("stale list metadata past the end of a shortened note is skipped", () => {
+	const original = "- apple\n- banana";
+	assert.equal(getSearchParagraphs("- apple", listCache(original)).length, 0);
+});
+
+test("an extended target line is rejected, while a newly appended ID is reused", () => {
+	const content = "- apple\n- banana";
+	const [block] = getSearchBlocks(content, listCache(content));
+	assert.throws(() => getBlockInsertion("- apple pie\n- banana", block), /has changed/);
+	assert.equal(getBlockInsertion("- apple ^saved\n- banana", block).existingId, "saved");
+});
+
+test("link insertion leaves the source and target untouched when the selection changes", async () => {
+	const fixture = appFor("- banana", listCache("- banana"));
+	const results = await search(fixture, ["banana"]);
+	let replacements = 0;
+	const modal = new AdvancedResultModal(fixture.app, { settings: {} }, results,
+		{ getSelection: () => "different", replaceSelection: () => { replacements++; } }, "banana", new Set());
+	await modal.insertLink(results[0]);
+	assert.equal(replacements, 0);
+	assert.equal(fixture.state.content, "- banana");
 });

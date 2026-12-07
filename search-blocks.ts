@@ -26,12 +26,15 @@ export function getSearchParagraphs(content: string, cache: CachedMetadata): Sea
 	const pointAt = (offset: number, line: number) => ({
 		offset, line, col: offset - offsets[line],
 	});
+	const validPosition = ({ start, end }: Pos) =>
+		start.line >= 0 && start.line <= end.line && end.line < lines.length &&
+		start.offset >= 0 && start.offset <= end.offset && end.offset <= content.length;
 	for (const section of cache.sections ?? []) {
-		if (section.type === "heading") continue;
+		if (section.type === "heading" || !validPosition(section.position)) continue;
 		const targets: SearchBlock[] = [];
 		const items = section.type === "list"
 			? (cache.listItems ?? []).filter(item =>
-				item.position.start.offset >= section.position.start.offset &&
+				validPosition(item.position) && item.position.start.offset >= section.position.start.offset &&
 				item.position.start.offset < section.position.end.offset
 			).sort((a, b) => a.position.start.offset - b.position.start.offset)
 			: [];
@@ -80,9 +83,15 @@ export function getBlockInsertion(content: string, block: SearchBlock): { offset
 		throw new Error("The search result has changed. Run the search again before inserting a link.");
 	}
 	const text = block.content.replace(/[\r\n]+$/, "");
+	const offset = position.start.offset + text.length;
+	const restOfLine = content.slice(offset).split(/\r?\n/, 1)[0];
+	const appendedId = !block.standaloneId ? restOfLine.match(/^[ \t]+\^([a-zA-Z0-9-]+)[ \t]*$/)?.[1] : undefined;
+	if (restOfLine.trim() && !appendedId) {
+		throw new Error("The search result has changed. Run the search again before inserting a link.");
+	}
 	return {
-		offset: position.start.offset + text.length,
-		existingId: block.id ?? (!block.standaloneId ? text.split("\n").pop()?.match(/\s\^([a-zA-Z0-9-]+)\s*$/)?.[1] : undefined),
+		offset,
+		existingId: block.id ?? appendedId ?? (!block.standaloneId ? text.split("\n").pop()?.match(/\s\^([a-zA-Z0-9-]+)\s*$/)?.[1] : undefined),
 	};
 }
 

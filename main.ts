@@ -34,6 +34,7 @@ interface EasyLinkSettings {
 	useDefaultStopwords: boolean;
 	customStopwords: string[];
 	searchCurrentFile: boolean;
+	headersOnlyByDefault: boolean;
 }
 
 const DEFAULT_SETTINGS: EasyLinkSettings = {
@@ -43,6 +44,7 @@ const DEFAULT_SETTINGS: EasyLinkSettings = {
 	useDefaultStopwords: true,
 	customStopwords: [],
 	searchCurrentFile: false,
+	headersOnlyByDefault: false,
 };
 
 interface SearchResult {
@@ -175,6 +177,7 @@ export default class EasyLinkPlugin extends Plugin {
 				}
 			}
 		} catch (error) {
+			new Notice("EasyLink could not complete the search. Please try again.");
 			console.error("EasyLink Search Error:", error);
 		} finally {
 			clearTimeout(noticeTimeout);
@@ -200,12 +203,6 @@ class SearchEngine {
 			if (foldersToIgnore.some(folder => file.path.startsWith(`${folder}/`))) continue;
 
 			const fileCache = this.app.metadataCache.getFileCache(file);
-
-			let fileContent: string | null = null;
-			const getFileContent = async () => {
-				if (fileContent === null) fileContent = await this.app.vault.cachedRead(file);
-				return fileContent;
-			};
 
 			const processContent = (text: string, type: SearchResult["type"], linkTarget: string, originalMarkdown: string, position?: Pos, block?: SearchBlock) => {
 				const contentWords = new Set(
@@ -237,8 +234,14 @@ class SearchEngine {
 				}
 			}
 
-			if (fileCache.sections) {
-				const content = await getFileContent();
+			if (fileCache.sections?.length) {
+				let content: string;
+				try {
+					content = await this.app.vault.cachedRead(file);
+				} catch (error) {
+					console.warn("EasyLink could not read a note:", file.path, error);
+					continue;
+				}
 				for (const paragraph of getSearchParagraphs(content, fileCache)) {
 					// Score the whole paragraph, but link to its best matching native block.
 					// Equal matches keep source order so the target is deterministic.
@@ -274,7 +277,7 @@ class SearchEngine {
 // --- 검색창 모달 ---
 class AdvancedResultModal extends FuzzySuggestModal<SearchResult> {
 	private highlightRegex: RegExp | null = null;
-	private showHeadersOnly = false;
+	private showHeadersOnly: boolean;
 	private allResults: SearchResult[];
 
 	constructor(
@@ -286,6 +289,7 @@ class AdvancedResultModal extends FuzzySuggestModal<SearchResult> {
 		private queryWords: Set<string>
 	) {
 		super(app);
+		this.showHeadersOnly = plugin.settings.headersOnlyByDefault;
 		this.allResults = results;
 		if (this.queryWords.size > 0) {
 			this.highlightRegex = new RegExp(`(${Array.from(this.queryWords).map(w => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`, "gi");
@@ -305,12 +309,13 @@ class AdvancedResultModal extends FuzzySuggestModal<SearchResult> {
 
 			const label = toggleContainer.createEl("label", { cls: "easylink-toggle-switch" });
 			const input = label.createEl("input", { type: "checkbox" });
+			input.checked = this.showHeadersOnly;
+			input.setAttribute("aria-label", "Headers only");
 			label.createSpan({ cls: "easylink-slider" });
 
 			input.addEventListener("change", (e) => {
 				this.showHeadersOnly = (e.target as HTMLInputElement).checked;
-				// @ts-ignore - Trigger internal update
-				this.onInput();
+				this.inputEl.dispatchEvent(new Event("input", { bubbles: true }));
 			});
 		}
 
@@ -421,7 +426,9 @@ class AdvancedResultModal extends FuzzySuggestModal<SearchResult> {
 
 	async insertLink(item: SearchResult) {
 		try {
+			this.checkSelection();
 			const linkPath = await this.buildLinkPath(item);
+			this.checkSelection();
 			this.editor.replaceSelection(`[[${linkPath}|${this.originalSelection}]]`);
 			new Notice(`Link to "${item.file.basename}" inserted.`);
 		} catch (error) {
@@ -430,11 +437,22 @@ class AdvancedResultModal extends FuzzySuggestModal<SearchResult> {
 		}
 	}
 
+	private checkSelection() {
+		if (this.editor.getSelection() !== this.originalSelection) {
+			throw new Error("The selected text has changed. Run the search again before inserting a link.");
+		}
+	}
+
 	async openNoteInNewTab(item: SearchResult) {
-		const filePath = this.app.metadataCache.fileToLinktext(item.file, "", true);
-		const linkPath = item.linkTarget ? `${filePath}#${item.linkTarget}` : filePath;
-		await this.app.workspace.openLinkText(linkPath, item.file.path, true);
-		new Notice(`Opened "${item.file.basename}" in a new tab.`);
+		try {
+			const filePath = this.app.metadataCache.fileToLinktext(item.file, "", true);
+			const linkPath = item.linkTarget ? `${filePath}#${item.linkTarget}` : filePath;
+			await this.app.workspace.openLinkText(linkPath, item.file.path, true);
+			new Notice(`Opened "${item.file.basename}" in a new tab.`);
+		} catch (error) {
+			new Notice(`Could not open "${item.file.basename}".`);
+			console.error("EasyLink open error:", error);
+		}
 	}
 }
 
@@ -446,6 +464,8 @@ class EasyLinkSettingTab extends PluginSettingTab {
 		const { containerEl } = this;
 		containerEl.empty();
 		new Setting(containerEl).setHeading().setName("General");
+		new Setting(containerEl).setName("Headers only by default").setDesc("Start each search with only heading results. You can change the filter in the search window.")
+			.addToggle((t) => t.setValue(this.plugin.settings.headersOnlyByDefault).onChange(async (v) => { this.plugin.settings.headersOnlyByDefault = v; await this.plugin.saveSettings(); }));
 		new Setting(containerEl).setName("Include current file in search").setDesc("If enabled, the currently active file will also be included in the search results.")
 			.addToggle((t) => t.setValue(this.plugin.settings.searchCurrentFile).onChange(async (v) => { this.plugin.settings.searchCurrentFile = v; await this.plugin.saveSettings(); }));
 		new Setting(containerEl).setName("Folders to ignore").setDesc('Prevent search in specific folders. Enter one folder path per line.')
